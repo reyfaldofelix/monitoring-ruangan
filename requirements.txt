@@ -1,10 +1,9 @@
+
 Flask>=3.0
-waitress>=3.0
-opencv-python-headless==4.11.0.86
-numpy>=1.26
+gunicorn>=23.0
+opencv-python-headless==4.12.0.88
+numpy>=1.26,<2.3
 imageio-ffmpeg>=0.5
 python-dotenv>=1.0
 tzdata>=2024.1
 supabase>=2.20
-ultralytics>=8.3.0
-gunicorn>=23.0
