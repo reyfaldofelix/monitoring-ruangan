@@ -1,0 +1,8 @@
+# Path relatif agar dataset dapat digunakan dari folder project lokal.
+path: .
+train: train/images
+val: valid/images
+test: test/images
+nc: 1
+names:
+  - Person dataset - v3 2023-11-16 1-52am

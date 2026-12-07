@@ -1,0 +1,26 @@
+VALIDASI SOURCE - PIR TOGGLE + RELAY + YOLO AUTO-CAPTURE
+
+Pemeriksaan yang dilakukan pada paket:
+- Python compileall: LULUS.
+- JavaScript dashboard (node --check): LULUS.
+- Dataset image counts: train 966, valid 276, test 140.
+- YOLO model path: models/best.pt.
+- Firmware GPIO: PIR GPIO13, relay GPIO15.
+- Firmware remote PIR state: GET /api/device-settings dengan X-API-Key.
+- Firmware PIR trigger: POST /api/trigger dengan X-API-Key.
+- Flask PIR toggle: POST /api/settings/pir dan penyimpanan Supabase settings.pir_enabled.
+- YOLO automatic recording path: event source "yolo", controlled by YOLO_AUTO_CAPTURE.
+- PIR automatic recording path: event source "pir", controlled by dashboard PIR toggle.
+- ZIP tidak menyertakan .env, data/secret.key, .venv, atau __pycache__.
+
+Belum dilakukan:
+- Kompilasi dengan Arduino IDE / ESP32 Arduino Core pada perangkat user.
+- Pengujian fisik AI Thinker ESP32-CAM, HC-SR501 dan relay GPIO15.
+- Pengujian runtime YOLO + Supabase + Telegram pada laptop user.
+
+Penting:
+- Isi WIFI_PASSWORD dan API_KEY di sketch sebelum upload.
+- API_KEY harus sama dengan TRIGGER_API_KEY pada .env.
+- Set YOLO_AUTO_CAPTURE=true pada .env agar deteksi manusia YOLO memulai rekaman.
+- Toggle PIR default OFF sampai diaktifkan pada dashboard (PIR_DEFAULT_ENABLED=false).
+- Relay default active LOW dan pulsa 1000 ms; sesuaikan RELAY_ACTIVE_LOW jika modul active HIGH.

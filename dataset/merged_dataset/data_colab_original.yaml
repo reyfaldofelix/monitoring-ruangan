@@ -1,0 +1,7 @@
+names:
+- Person dataset - v3 2023-11-16 1-52am
+nc: 1
+path: /content/drive/MyDrive/YOLO_Human_Project/merged_dataset
+test: test/images
+train: train/images
+val: valid/images

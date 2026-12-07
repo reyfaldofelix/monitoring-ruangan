@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <meta name="theme-color" content="#13232D">
+  <title>{% block title %}{% endblock %} - Pemantau Ruangan</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+{% if session.user %}
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('pages.dashboard') }}">Pemantau Ruangan</a>
+    <nav aria-label="Menu utama">
+      <a href="{{ url_for('pages.dashboard') }}"{% if request.endpoint == 'pages.dashboard' %} aria-current="page"{% endif %}>Pantau</a>
+      <a href="{{ url_for('pages.history') }}"{% if request.endpoint == 'pages.history' %} aria-current="page"{% endif %}>Riwayat</a>
+    </nav>
+    <form method="post" action="{{ url_for('auth.logout') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="linklike" type="submit">Keluar</button>
+    </form>
+  </header>
+{% endif %}
+<main>
+{% block content %}{% endblock %}
+</main>
+{% if session.user %}{% include "_viewer.html" %}{% endif %}
+<script src="{{ url_for('static', filename='js/common.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

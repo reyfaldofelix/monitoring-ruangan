@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Pantau{% endblock %}
+{% block content %}
+<div class="dash" data-clip="{{ clip_seconds }}">
+  <section class="live" aria-label="Tayangan langsung {{ camera_name }}">
+    <div class="viewfinder">
+      <img id="live" alt="Tayangan langsung dari {{ camera_name }}" src="/stream">
+      <span class="pill" id="live-pill" data-state="connecting">Menyambung</span>
+      <p class="offline-note" id="offline-note" hidden>Kamera tidak tersambung. Memeriksa ulang setiap 3 detik.</p>
+    </div>
+    <div class="actions">
+      <button class="btn primary" id="capture-btn" type="button">Ambil bukti sekarang</button>
+      <label class="switch security-switch">
+        <input type="checkbox" id="pir-toggle" disabled>
+        <span class="track" aria-hidden="true"></span>
+        <span>Sensor PIR — aktif/nonaktif</span>
+      </label>
+    </div>
+    <p class="hint" id="hint" role="status">PIR dan YOLO bekerja independen: PIR merekam aktivitas gerakan, sedangkan YOLO dapat merekam saat mengonfirmasi manusia. Toggle hanya mengatur sensor PIR.</p>
+    <p class="yolo-status" id="yolo-status" role="status">Memeriksa model YOLO...</p>
+    <p class="camera-health" id="camera-health" role="status">Memeriksa kondisi kamera...</p>
+    <p class="telegram-status" id="telegram-status" role="status">Memeriksa notifikasi Telegram...</p>
+  </section>
+
+  <aside class="side" aria-label="Bukti terbaru">
+    <p class="today"><strong id="today-count">0</strong> bukti tersimpan hari ini</p>
+    <div class="side-head">
+      <h2>Bukti terbaru</h2>
+      <a href="{{ url_for('pages.history') }}">Lihat semua riwayat</a>
+    </div>
+    <ul class="event-list" id="latest"></ul>
+    <p class="empty" id="latest-empty" hidden>Belum ada bukti. Aktifkan Sensor PIR untuk merekam aktivitas dari PIR, atau tunggu deteksi manusia YOLO.</p>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>{% endblock %}
