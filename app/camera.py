@@ -1,8 +1,7 @@
-"""Kamera: sumber frame, buffer bukti, overlay YOLO, dan pemeriksaan kamera tertutup.
+"""Sumber frame, buffer bukti, YOLO human detection, dan pemeriksaan kamera.
 
-PIR adalah pemicu aktivitas dari sensor untuk perekaman otomatis. CameraHub tidak
-melakukan motion detection antar-frame. YOLO mengklasifikasikan manusia dan menggambar
-overlay secara independen dari status toggle PIR; perekaman otomatis tetap dipicu PIR.
+Tidak ada motion detection antar-frame. Perekaman otomatis dapat dimulai oleh
+endpoint PIR atau callback YOLO yang terkonfirmasi; keduanya independen.
 """
 from __future__ import annotations
 
@@ -52,9 +51,8 @@ class CameraHub:
         self.detector = detector
         self.on_camera_tamper = on_camera_tamper
         self.on_camera_restored = on_camera_restored
+        self.on_person_confirmed = None
         self.online = False
-        # Dipertahankan untuk kompatibilitas status lama; tidak digunakan sebagai pemicu.
-        self.motion_enabled = False
         self._cond = threading.Condition()
         self._frames: deque[tuple[float, bytes]] = deque()
         self._latest: tuple[float, bytes] | None = None
@@ -62,17 +60,18 @@ class CameraHub:
         self._thread: threading.Thread | None = None
         self._keep = cfg.pre_roll_seconds + cfg.clip_seconds + 4
 
-        # YOLO hanya klasifikasi/overlay; toggle PIR tidak mematikan analisis YOLO.
-        # security_enabled dipertahankan sebagai alias kompatibilitas versi lama.
-        self.security_enabled = False
+        # YOLO state: independently detects people and may start a recording.
         self.person_detected = False
         self.person_confidence = 0.0
         self._yolo_frame_counter = 0
         self._last_yolo_boxes = []
         self._last_yolo_inference = 0.0
         self._person_hits = 0
+        self._person_absent_since: float | None = None
+        self._person_event_active = False
+        self._last_yolo_capture_at = 0.0
 
-        # Pemantauan kondisi lensa (bukan motion detection).
+        # Camera obstruction monitor: checks image quality, not motion.
         self.camera_obstructed = False
         self._tamper_suspect_since: float | None = None
         self._tamper_clear_since: float | None = None
@@ -117,7 +116,7 @@ class CameraHub:
             return None
 
     def collect(self, start: float, end: float, timeout: float):
-        """Ambil frame di antara start..end; menunggu sampai end tercapai (atau timeout)."""
+        """Ambil frame pada rentang waktu; tunggu sampai akhir atau timeout."""
         with self._cond:
             self._cond.wait_for(
                 lambda: self._stop.is_set() or (self._latest and self._latest[0] >= end),
@@ -133,7 +132,7 @@ class CameraHub:
         if isinstance(target, int) and os.name == "nt":
             cap = cv2.VideoCapture(target, cv2.CAP_DSHOW)
         else:
-            cap = cv2.VideoCapture(target)
+            cap = cv2.VideoCapture(target, cv2.CAP_FFMPEG)
         if not cap.isOpened():
             cap.release()
             return None
@@ -175,12 +174,10 @@ class CameraHub:
 
     def _process(self, frame, now: float) -> None:
         frame = self._fit(frame)
-
-        # Kesehatan kamera diukur dari kualitas frame, bukan pergerakan antar-frame.
         tamper_transition = self._check_camera_obstruction(frame, now)
 
-        # YOLO hanya mengenali manusia dan menggambar overlay. Tidak memicu Recorder.
-        self._detect_person(frame, now)
+        # YOLO classification and auto-capture are independent of the PIR toggle.
+        yolo_event_confidence = self._detect_person(frame, now)
 
         self._stamp(frame, now)
         ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -201,40 +198,75 @@ class CameraHub:
         elif tamper_transition == "restored" and self.on_camera_restored:
             self.on_camera_restored()
 
-    def _detect_person(self, frame, now: float) -> None:
-        """YOLO hanya klasifikasi manusia untuk status/overlay; tidak membuat bukti."""
+        # Run recording callback outside the camera read loop.
+        if yolo_event_confidence is not None and self.on_person_confirmed:
+            threading.Thread(
+                target=self.on_person_confirmed,
+                args=(yolo_event_confidence,),
+                name="yolo-recorder-trigger",
+                daemon=True,
+            ).start()
+
+    def _detect_person(self, frame, now: float) -> float | None:
+        """Run YOLO; return confidence only on a new confirmed-human event."""
         if not self.yolo_ready:
             self.person_detected = False
             self.person_confidence = 0.0
             self._last_yolo_boxes = []
             self._person_hits = 0
-            return
+            self._person_event_active = False
+            self._person_absent_since = None
+            return None
 
         self._yolo_frame_counter += 1
+        new_event_confidence = None
         if self._yolo_frame_counter % self.cfg.yolo_frame_skip == 0:
             detections = self.detector.predict(frame)
             self._last_yolo_boxes = detections
             self._last_yolo_inference = now
             self.person_detected = bool(detections)
+
             if detections:
+                # A sufficiently long absence rearms detection for a new visitor.
+                if (
+                    self._person_absent_since is not None
+                    and now - self._person_absent_since >= self.cfg.yolo_rearm_seconds
+                ):
+                    self._person_event_active = False
+                    self._person_hits = 0
+                self._person_absent_since = None
                 self._person_hits += 1
                 self.person_confidence = max(item.confidence for item in detections)
+
+                if (
+                    self.cfg.yolo_auto_capture
+                    and self._person_hits >= self.cfg.yolo_confirm_hits
+                    and not self._person_event_active
+                    and now - self._last_yolo_capture_at >= self.cfg.yolo_cooldown
+                ):
+                    self._person_event_active = True
+                    self._last_yolo_capture_at = now
+                    new_event_confidence = self.person_confidence
+                    log.info("YOLO mengonfirmasi manusia (confidence=%.3f).", self.person_confidence)
             else:
-                self._person_hits = 0
                 self.person_confidence = 0.0
+                self._person_hits = 0
+                if self._person_absent_since is None:
+                    self._person_absent_since = now
+                elif self._person_event_active and now - self._person_absent_since >= self.cfg.yolo_rearm_seconds:
+                    self._person_event_active = False
 
         overlay_ttl = max(0.75, (self.cfg.yolo_frame_skip + 1) / self.cfg.target_fps * 2)
         if now - self._last_yolo_inference > overlay_ttl:
             self._last_yolo_boxes = []
+            self.person_detected = False
+            self.person_confidence = 0.0
         if self._last_yolo_boxes and self.detector:
             self.detector.draw(frame, self._last_yolo_boxes)
+        return new_event_confidence
 
     def _check_camera_obstruction(self, frame, now: float) -> str | None:
-        """Deteksi frame sangat gelap/seragam atau sangat blur secara persisten.
-
-        Ini bukan deteksi gerak. Ambang dibuat konservatif agar ruangan gelap normal
-        tidak otomatis dianggap tertutup; tetap perlu kalibrasi kondisi pencahayaan.
-        """
+        """Detect persistently dark/flat/blurred frames; this is not motion detection."""
         if not self.cfg.camera_tamper_enabled:
             return None
         if now - self._last_tamper_check < self.cfg.camera_tamper_check_seconds:
@@ -247,10 +279,7 @@ class CameraHub:
         std = float(np.std(gray))
         lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
-        dark_and_uniform = (
-            mean <= self.cfg.tamper_dark_mean
-            and std <= self.cfg.tamper_dark_std
-        )
+        dark_and_uniform = mean <= self.cfg.tamper_dark_mean and std <= self.cfg.tamper_dark_std
         very_blurry_and_uniform = (
             mean <= self.cfg.tamper_blur_mean_max
             and std <= self.cfg.tamper_blur_std_max

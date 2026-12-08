@@ -10,8 +10,7 @@ from flask import Flask, abort, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash
 
-from . import supa
-from . import events
+from . import events, supa
 from .camera import CameraHub
 from .config import Config, load_config
 from .notifications import TelegramNotifier
@@ -59,7 +58,7 @@ def create_app(cfg: Config | None = None) -> Flask:
     saved_pir = supa.get_setting("pir_enabled")
     if saved_pir is None:
         legacy_security = supa.get_setting("security_enabled")
-        pir_enabled = (legacy_security == "1") if legacy_security is not None else getattr(cfg, "pir_default_enabled", getattr(cfg, "motion_default", False))
+        pir_enabled = (legacy_security == "1") if legacy_security is not None else cfg.pir_default_enabled
     else:
         pir_enabled = saved_pir == "1"
 
@@ -96,6 +95,9 @@ def create_app(cfg: Config | None = None) -> Flask:
         pir_enabled=pir_enabled,
         pir_lock=threading.Lock(),
         last_pir_trigger=0.0,
+        relay_status_lock=threading.Lock(),
+        relay_status_checked_at=0.0,
+        relay_status_cache=None,
         throttle=LoginThrottle(),
         admin_hash=generate_password_hash(cfg.admin_password),
     )
@@ -104,11 +106,8 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     @app.before_request
     def protect_writes():
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            # Endpoint relay hanya menerima Bearer token server-ke-server.
-            if request.path.startswith("/api/relay/"):
-                return
-            if request.endpoint != "api.trigger" and not csrf_valid():
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.endpoint not in {"api.trigger", "api.relay_capture"}:
+            if not csrf_valid():
                 abort(403)
 
     app.after_request(apply_headers)
@@ -121,6 +120,11 @@ def create_app(cfg: Config | None = None) -> Flask:
         app.register_blueprint(bp)
 
     recorder.cleanup()
-    hub.start()
+    if cfg.camera_relay_url:
+        # Pada Railway, kamera dan YOLO tetap berjalan di laptop lokal.
+        # Jangan jalankan CameraHub simulasi di server dashboard cloud.
+        log.info("Mode relay kamera aktif; CameraHub lokal tidak dijalankan pada server dashboard.")
+    else:
+        hub.start()
     log.info("Status awal Sensor PIR: %s", "AKTIF" if pir_enabled else "NONAKTIF")
     return app

@@ -4,7 +4,7 @@
 <div class="dash" data-clip="{{ clip_seconds }}">
   <section class="live" aria-label="Tayangan langsung {{ camera_name }}">
     <div class="viewfinder">
-      <img id="live" alt="Tayangan langsung dari {{ camera_name }}" src="/api/camera/live">
+      <img id="live" alt="Tayangan langsung dari {{ camera_name }}" src="/stream">
       <span class="pill" id="live-pill" data-state="connecting">Menyambung</span>
       <p class="offline-note" id="offline-note" hidden>Kamera tidak tersambung. Memeriksa ulang setiap 3 detik.</p>
     </div>
@@ -16,7 +16,7 @@
         <span>Sensor PIR — aktif/nonaktif</span>
       </label>
     </div>
-    <p class="hint" id="hint" role="status">Sensor PIR memicu perekaman aktivitas. YOLO berjalan independen untuk mengklasifikasikan manusia dan menampilkan bounding box; YOLO tidak memulai rekaman.</p>
+    <p class="hint" id="hint" role="status">PIR dan YOLO bekerja independen: PIR merekam aktivitas gerakan, sedangkan YOLO dapat merekam saat mengonfirmasi manusia. Toggle hanya mengatur sensor PIR.</p>
     <p class="yolo-status" id="yolo-status" role="status">Memeriksa model YOLO...</p>
     <p class="camera-health" id="camera-health" role="status">Memeriksa kondisi kamera...</p>
     <p class="telegram-status" id="telegram-status" role="status">Memeriksa notifikasi Telegram...</p>
@@ -29,7 +29,7 @@
       <a href="{{ url_for('pages.history') }}">Lihat semua riwayat</a>
     </div>
     <ul class="event-list" id="latest"></ul>
-    <p class="empty" id="latest-empty" hidden>Belum ada bukti. Aktifkan Sensor PIR untuk perekaman otomatis, atau tekan "Ambil bukti sekarang".</p>
+    <p class="empty" id="latest-empty" hidden>Belum ada bukti. Aktifkan Sensor PIR untuk merekam aktivitas dari PIR, atau tunggu deteksi manusia YOLO.</p>
   </aside>
 </div>
 {% endblock %}
