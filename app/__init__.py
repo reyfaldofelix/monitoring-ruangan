@@ -10,11 +10,12 @@ from flask import Flask, abort, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash
 
-from . import events, supa
+from . import supa
+from . import events
 from .camera import CameraHub
 from .config import Config, load_config
 from .notifications import TelegramNotifier
-from .recorder import Recorder
+from .recorder import CameraOffline, Recorder, RecorderBusy
 from .routes import api, auth, pages
 from .security import LoginThrottle, apply_headers, build_csp, csrf_token, csrf_valid
 from .yolo_detector import PersonDetector
@@ -53,18 +54,39 @@ def create_app(cfg: Config | None = None) -> Flask:
     )
     recorder = Recorder(cfg, hub)
 
-    # Pengaturan PIR baru dipisahkan dari klasifikasi YOLO.
-    # Jika belum pernah disimpan, migrasikan nilai security_enabled versi lama.
+    # PIR is independently armed from the dashboard. Use the old security setting
+    # only as a one-time migration fallback for existing installations.
     saved_pir = supa.get_setting("pir_enabled")
     if saved_pir is None:
         legacy_security = supa.get_setting("security_enabled")
-        pir_enabled = legacy_security == "1" if legacy_security is not None else False
-        supa.set_setting("pir_enabled", "1" if pir_enabled else "0")
+        pir_enabled = (legacy_security == "1") if legacy_security is not None else getattr(cfg, "pir_default_enabled", getattr(cfg, "motion_default", False))
     else:
         pir_enabled = saved_pir == "1"
 
-    # Atribut ini dipertahankan agar endpoint/klien versi lama tetap kompatibel.
-    hub.security_enabled = pir_enabled
+    def on_person_confirmed(confidence: float) -> None:
+        """YOLO is an independent recording source; it does not depend on PIR state."""
+        if not cfg.yolo_auto_capture:
+            return
+        event_id = None
+        recording_started = False
+        try:
+            event_id = recorder.start("yolo")
+            recording_started = True
+            log.info("YOLO mengonfirmasi manusia (confidence=%.3f); bukti #%s dimulai.", confidence, event_id)
+        except CameraOffline:
+            log.warning("YOLO mendeteksi manusia, tetapi kamera tidak siap untuk merekam.")
+        except RecorderBusy:
+            # If a PIR/manual clip is already in progress, that clip already contains
+            # the current camera frames. Avoid creating overlapping writer jobs.
+            log.info("YOLO mengonfirmasi manusia saat Recorder sedang sibuk; kejadian tercakup dalam rekaman aktif.")
+        notifier.notify_yolo_activity(
+            event_id=event_id,
+            when=datetime.now(cfg.tz),
+            confidence=confidence,
+            recording_started=recording_started,
+        )
+
+    hub.on_person_confirmed = on_person_confirmed
 
     app.extensions["monitor"] = SimpleNamespace(
         cfg=cfg,
@@ -83,8 +105,7 @@ def create_app(cfg: Config | None = None) -> Flask:
     @app.before_request
     def protect_writes():
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            # Jalur relay tidak memakai cookie browser; setiap endpoint relay
-            # memverifikasi Authorization: Bearer <CAMERA_RELAY_TOKEN>.
+            # Endpoint relay hanya menerima Bearer token server-ke-server.
             if request.path.startswith("/api/relay/"):
                 return
             if request.endpoint != "api.trigger" and not csrf_valid():
