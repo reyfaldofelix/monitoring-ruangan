@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -53,6 +54,14 @@ def create_app(cfg: Config | None = None) -> Flask:
     )
     recorder = Recorder(cfg, hub)
 
+    # Alarm buzzer dipicu langsung oleh konfirmasi YOLO, independen dari PIR.
+    # Sequence bertambah sekali untuk setiap event manusia baru yang dikonfirmasi.
+    alarm_lock = threading.Lock()
+    alarm_state = {
+        "sequence": 0,
+        "duration_ms": 3000,
+    }
+
     # PIR is independently armed from the dashboard. Use the old security setting
     # only as a one-time migration fallback for existing installations.
     saved_pir = supa.get_setting("pir_enabled")
@@ -63,9 +72,19 @@ def create_app(cfg: Config | None = None) -> Flask:
         pir_enabled = saved_pir == "1"
 
     def on_person_confirmed(confidence: float) -> None:
-        """YOLO is an independent recording source; it does not depend on PIR state."""
+        """YOLO mengonfirmasi event manusia; alarm tidak bergantung pada PIR."""
         if not cfg.yolo_auto_capture:
             return
+
+        with alarm_lock:
+            alarm_state["sequence"] += 1
+            alarm_sequence = alarm_state["sequence"]
+
+        log.info(
+            "[BUZZER] YOLO mengonfirmasi manusia; perintah alarm #%s dikirim ke ESP32-CAM.",
+            alarm_sequence,
+        )
+
         event_id = None
         recording_started = False
         try:
@@ -95,6 +114,10 @@ def create_app(cfg: Config | None = None) -> Flask:
         pir_enabled=pir_enabled,
         pir_lock=threading.Lock(),
         last_pir_trigger=0.0,
+        alarm_lock=alarm_lock,
+        alarm_state=alarm_state,
+        pir_sync_lock=threading.Lock(),
+        pir_setting_sync_at=0.0,
         relay_status_lock=threading.Lock(),
         relay_status_checked_at=0.0,
         relay_status_cache=None,

@@ -1,33 +1,33 @@
 /*
-  =============================================================
-  PEMANTAU RUANGAN - ESP32-CAM AI THINKER + HC-SR501 + RELAY
-  =============================================================
+  ==========================================================
+  PEMANTAU RUANGAN
+  ESP32-CAM AI THINKER + HC-SR501 + RELAY + FLASK / YOLO
+  ==========================================================
 
-  TUGAS ESP32-CAM:
-  1. Menyediakan stream kamera MJPEG.
-  2. Membaca PIR HC-SR501 pada GPIO13.
-  3. Mengirim trigger PIR ke Flask jika toggle PIR di dashboard ON.
-  4. Mengaktifkan relay GPIO15 selama RELAY_PULSE_MS saat PIR trigger.
-  5. Mengambil status toggle PIR dari Flask setiap beberapa detik.
+  ESP32-CAM:
+    - Menyediakan MJPEG stream.
+    - Membaca sensor PIR pada GPIO13.
+    - Mengendalikan relay GPIO15 untuk buzzer setelah YOLO mengonfirmasi manusia.
+    - Mengirim trigger PIR ke Flask.
+    - Membaca toggle PIR dari Flask.
 
-  YOLO TIDAK DIJALANKAN DI ESP32-CAM.
-  YOLO berjalan di Flask/laptop dan dapat memulai rekaman secara mandiri.
+  Laptop / Flask:
+    - Menjalankan YOLO pada stream kamera.
+    - YOLO dapat memicu perekaman manusia secara independen dari PIR.
+    - Flask mengendalikan toggle PIR melalui /api/device-settings.
 
-  CAMERA:
-    Ping   : http://IP_ESP32:81/ping
-    Stream : http://IP_ESP32:81/stream
+  Stream : http://IP_ESP32:81/stream
+  Ping   : http://IP_ESP32:81/ping
+  Flask  : http://172.20.10.2:8000
+  Trigger: http://172.20.10.2:8000/api/trigger
+  Settings: http://172.20.10.2:8000/api/device-settings
 
-  FLASK:
-    Trigger        : http://172.20.10.2:8000/api/trigger
-    Device setting : http://172.20.10.2:8000/api/device-settings
-
-  PIN:
-    PIR OUT : GPIO13
-    Relay IN: GPIO15
+  PIR OUT: GPIO13
+  RELAY IN: GPIO15 (kontrol alarm buzzer setelah konfirmasi YOLO)
 
   BOARD: AI Thinker ESP32-CAM
   SERIAL: 115200 baud
-  =============================================================
+  ==========================================================
 */
 
 #include "esp_camera.h"
@@ -36,57 +36,75 @@
 #include <HTTPClient.h>
 #include <string.h>
 #include <stdio.h>
+#include <limits.h>
 
-// =============================================================
-// 1. WIFI DAN FLASK - KONFIGURASI JARINGAN DIPERTAHANKAN
-// =============================================================
+// ==========================================================
+// 1. WIFI DAN FLASK
+// ==========================================================
 
-const char* WIFI_SSID = "arza fawazi";
-const char* WIFI_PASSWORD = "ISI_PASSWORD_WIFI_KAMU";
+const char* WIFI_SSID = "iPhone";
+const char* WIFI_PASSWORD = "nisacantik";
 
-const char* FLASK_BASE_URL = "http://172.20.10.2:8000";
-const char* TRIGGER_URL = "http://172.20.10.2:8000/api/trigger";
-const char* DEVICE_SETTINGS_URL = "http://172.20.10.2:8000/api/device-settings";
+const char* TRIGGER_URL =
+  "http://172.20.10.7:8000/api/trigger";
 
-// Harus sama persis dengan TRIGGER_API_KEY pada .env.
-// Gunakan API key baru, karena key lama sudah pernah dibagikan.
-const char* API_KEY = "ISI_API_KEY_BARU_YANG_SAMA_DENGAN_ENV";
+const char* DEVICE_SETTINGS_URL =
+  "http://172.20.10.7:8000/api/device-settings";
 
-// =============================================================
+// Isi dengan nilai TRIGGER_API_KEY yang sama di file .env.
+// Gunakan API key baru karena key sebelumnya sudah pernah terekspos.
+const char* API_KEY = "P5Snl5twRelGW53BkNuCaW8YM2uAQOTJlPmdWPGt9ng";
+
+// ==========================================================
 // 2. PIN PIR DAN RELAY
-// =============================================================
+// ==========================================================
 
 #define PIR_PIN 13
 #define RELAY_PIN 15
 
-// Sebagian besar modul relay 1-channel 5V aktif LOW.
-// Ubah ke false jika modul relay kamu aktif HIGH.
+// Kebanyakan modul relay 1-channel 5V aktif LOW.
+// Ubah menjadi false jika modul kamu aktif HIGH.
 static const bool RELAY_ACTIVE_LOW = true;
-static const unsigned long RELAY_PULSE_MS = 1000UL;
+static const unsigned long RELAY_DEFAULT_PULSE_MS = 3000UL;
+static const unsigned long RELAY_MIN_PULSE_MS = 300UL;
+static const unsigned long RELAY_MAX_PULSE_MS = 10000UL;
 
 static const unsigned long PIR_WARMUP_MS = 30000UL;
 static const unsigned long PIR_RETRY_MS = 5000UL;
 static const unsigned long PIR_EDGE_GUARD_MS = 1200UL;
-static const unsigned long SETTINGS_POLL_MS = 4000UL;
-static const unsigned long SETTINGS_STALE_MS = 15000UL;
+
+// Polling tiap 1 detik agar alarm YOLO cepat diterima ESP32-CAM.
+static const unsigned long SETTINGS_POLL_MS = 1000UL;
+// PIR otomatis OFF jika Flask tidak berhasil dihubungi selama 90 detik.
+static const unsigned long SETTINGS_STALE_MS = 90000UL;
+// Batasi log kegagalan agar Serial Monitor tidak dibanjiri pesan.
+static const unsigned long SETTINGS_ERROR_LOG_MS = 15000UL;
 
 unsigned long pirReadyAt = 0;
 unsigned long lastPirPostAt = 0;
 unsigned long lastPirEdgeAt = 0;
 unsigned long lastSettingsPollAt = 0;
 unsigned long lastSettingsSuccessAt = 0;
+unsigned long lastSettingsErrorLogAt = 0;
 unsigned long lastWiFiCheckAt = 0;
 unsigned long relayOffAt = 0;
+unsigned long lastAlarmSequence = 0;
+bool hasAlarmSequence = false;
 
 int previousPirState = LOW;
+int lastLoggedPirState = -1;
+
 bool pirArmed = false;
-bool pirEnabledRemote = false;  // Fail-safe: OFF sampai Flask mengonfirmasi.
+bool pirEnabledRemote = false;     // Fail-safe: OFF sampai Flask memberi status valid.
+bool hasValidPirSetting = false;
 bool pendingPirTrigger = false;
 bool relayIsOn = false;
 
-// =============================================================
+unsigned int settingsFailureCount = 0;
+
+// ==========================================================
 // 3. PIN KAMERA AI THINKER ESP32-CAM
-// =============================================================
+// ==========================================================
 
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
@@ -107,9 +125,9 @@ bool relayIsOn = false;
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-// =============================================================
+// ==========================================================
 // 4. HTTP CAMERA SERVER
-// =============================================================
+// ==========================================================
 
 httpd_handle_t streamHttpd = nullptr;
 
@@ -122,21 +140,25 @@ static const char* STREAM_BOUNDARY =
 static const char* STREAM_PART =
   "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
 
-// =============================================================
-// 5. RELAY CONTROL
-// =============================================================
+// ==========================================================
+// 5. RELAY CONTROL (NON-BLOCKING)
+// ==========================================================
 
 void setRelay(bool active) {
   const uint8_t onLevel = RELAY_ACTIVE_LOW ? LOW : HIGH;
   const uint8_t offLevel = RELAY_ACTIVE_LOW ? HIGH : LOW;
+
   digitalWrite(RELAY_PIN, active ? onLevel : offLevel);
   relayIsOn = active;
 }
 
-void triggerRelayPulse() {
+void triggerRelayPulse(unsigned long durationMs) {
+  if (durationMs < RELAY_MIN_PULSE_MS) durationMs = RELAY_MIN_PULSE_MS;
+  if (durationMs > RELAY_MAX_PULSE_MS) durationMs = RELAY_MAX_PULSE_MS;
+
   setRelay(true);
-  relayOffAt = millis() + RELAY_PULSE_MS;
-  Serial.println("[RELAY] Aktif: pulsa relay karena trigger PIR");
+  relayOffAt = millis() + durationMs;
+  Serial.printf("[BUZZER] Relay aktif selama %lu ms setelah konfirmasi YOLO\n", durationMs);
 }
 
 void serviceRelay() {
@@ -146,9 +168,9 @@ void serviceRelay() {
   }
 }
 
-// =============================================================
+// ==========================================================
 // 6. PING HANDLER
-// =============================================================
+// ==========================================================
 
 static esp_err_t pingHandler(httpd_req_t* req) {
   const char* response = "ESP32-CAM HTTP OK";
@@ -156,9 +178,9 @@ static esp_err_t pingHandler(httpd_req_t* req) {
   return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
 }
 
-// =============================================================
+// ==========================================================
 // 7. MJPEG STREAM HANDLER
-// =============================================================
+// ==========================================================
 
 static esp_err_t streamHandler(httpd_req_t* req) {
   Serial.println("[CAM] Client membuka stream");
@@ -178,61 +200,73 @@ static esp_err_t streamHandler(httpd_req_t* req) {
 
   while (true) {
     camera_fb_t* fb = esp_camera_fb_get();
+
     if (fb == nullptr) {
       Serial.println("[CAM] Gagal mengambil frame");
       return ESP_FAIL;
     }
 
-    const size_t headerLen = snprintf(
+    const size_t frameLength = fb->len;
+    const size_t headerLength = snprintf(
       header,
       sizeof(header),
       STREAM_PART,
-      static_cast<unsigned int>(fb->len)
+      static_cast<unsigned int>(frameLength)
     );
 
-    res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
+    res = httpd_resp_send_chunk(
+      req,
+      STREAM_BOUNDARY,
+      strlen(STREAM_BOUNDARY)
+    );
+
     if (res == ESP_OK) {
-      res = httpd_resp_send_chunk(req, header, headerLen);
+      res = httpd_resp_send_chunk(req, header, headerLength);
     }
+
     if (res == ESP_OK) {
       res = httpd_resp_send_chunk(
         req,
         reinterpret_cast<const char*>(fb->buf),
-        fb->len
+        frameLength
       );
     }
 
+    esp_camera_fb_return(fb);
+
     if (firstFrame) {
       if (res == ESP_OK) {
-        Serial.printf("[CAM] Frame pertama terkirim: %u bytes\n",
-                      static_cast<unsigned int>(fb->len));
+        Serial.printf(
+          "[CAM] Frame pertama terkirim: %u bytes\n",
+          static_cast<unsigned int>(frameLength)
+        );
       } else {
         Serial.printf("[CAM] Frame pertama gagal dikirim: %d\n", res);
       }
       firstFrame = false;
     }
 
-    esp_camera_fb_return(fb);
-
     if (res != ESP_OK) {
       Serial.printf("[CAM] Stream terputus: %d\n", res);
       break;
     }
+
     delay(10);
   }
+
   return res;
 }
 
-// =============================================================
+// ==========================================================
 // 8. START CAMERA STREAM SERVER
-// =============================================================
+// ==========================================================
 
 void startCameraStream() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = 81;
   config.ctrl_port = 32769;
   config.max_uri_handlers = 2;
-  config.stack_size = 8192;
+  config.stack_size = 12288;
   config.lru_purge_enable = true;
 
   httpd_uri_t pingUri = {};
@@ -245,23 +279,25 @@ void startCameraStream() {
   streamUri.method = HTTP_GET;
   streamUri.handler = streamHandler;
 
-  esp_err_t result = httpd_start(&streamHttpd, &config);
+  const esp_err_t result = httpd_start(&streamHttpd, &config);
   if (result != ESP_OK) {
     Serial.printf("[CAM] Gagal memulai HTTP server: %d\n", result);
     return;
   }
 
-  const esp_err_t pingResult = httpd_register_uri_handler(streamHttpd, &pingUri);
-  const esp_err_t streamResult = httpd_register_uri_handler(streamHttpd, &streamUri);
+  const esp_err_t pingResult =
+    httpd_register_uri_handler(streamHttpd, &pingUri);
+  const esp_err_t streamResult =
+    httpd_register_uri_handler(streamHttpd, &streamUri);
 
   Serial.printf("[CAM] Registrasi ping: %d\n", pingResult);
   Serial.printf("[CAM] Registrasi stream: %d\n", streamResult);
   Serial.println("[CAM] HTTP Server port 81 aktif");
 }
 
-// =============================================================
+// ==========================================================
 // 9. CAMERA INITIALIZATION
-// =============================================================
+// ==========================================================
 
 bool startCamera() {
   camera_config_t config = {};
@@ -292,7 +328,7 @@ bool startCamera() {
 
   if (psramFound()) {
     Serial.println("[CAM] PSRAM ditemukan");
-    config.frame_size = FRAMESIZE_QVGA;
+    config.frame_size = FRAMESIZE_VGA;
     config.jpeg_quality = 12;
     config.fb_count = 2;
     config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -308,6 +344,12 @@ bool startCamera() {
 
   Serial.println("[CAM] Memulai kamera...");
   const esp_err_t err = esp_camera_init(&config);
+  sensor_t *s = esp_camera_sensor_get();
+
+if (s != NULL) {
+    s->set_vflip(s, 1);
+    s->set_hmirror(s, 1);
+}
   if (err != ESP_OK) {
     Serial.printf("[CAM] Kamera gagal: 0x%x\n", err);
     return false;
@@ -317,9 +359,9 @@ bool startCamera() {
   return true;
 }
 
-// =============================================================
+// ==========================================================
 // 10. WIFI
-// =============================================================
+// ==========================================================
 
 bool connectWiFi() {
   WiFi.mode(WIFI_STA);
@@ -329,7 +371,9 @@ bool connectWiFi() {
 
   Serial.print("[WiFi] Menghubungkan");
   const unsigned long startAt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAt < 30000UL) {
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startAt < 30000UL) {
     delay(500);
     Serial.print(".");
   }
@@ -343,79 +387,222 @@ bool connectWiFi() {
   Serial.println("[WiFi] Berhasil terhubung");
   Serial.print("[WiFi] IP ESP32-CAM: ");
   Serial.println(WiFi.localIP());
+  Serial.print("[WiFi] Gateway: ");
+  Serial.println(WiFi.gatewayIP());
+  Serial.print("[WiFi] RSSI: ");
+  Serial.print(WiFi.RSSI());
+  Serial.println(" dBm");
   Serial.print("[WiFi] MAC Address: ");
   Serial.println(WiFi.macAddress());
+
   Serial.print("[CAM] Ping: http://");
   Serial.print(WiFi.localIP());
   Serial.println(":81/ping");
   Serial.print("[CAM] Stream: http://");
   Serial.print(WiFi.localIP());
   Serial.println(":81/stream");
+
   return true;
 }
 
-// =============================================================
-// 11. POLLING TOGGLE PIR DARI DASHBOARD FLASK
-// =============================================================
+// ==========================================================
+// 11. PARSE STATUS PIR DARI JSON FLASK
+// ==========================================================
+
+bool parsePirEnabled(const String& body, bool& enabled) {
+  const int keyPosition = body.indexOf("\"pir_enabled\"");
+  if (keyPosition < 0) return false;
+
+  const int colonPosition = body.indexOf(':', keyPosition);
+  if (colonPosition < 0) return false;
+
+  int valuePosition = colonPosition + 1;
+  while (valuePosition < static_cast<int>(body.length()) &&
+         (body[valuePosition] == ' ' ||
+          body[valuePosition] == '\t' ||
+          body[valuePosition] == '\r' ||
+          body[valuePosition] == '\n')) {
+    valuePosition++;
+  }
+
+  if (body.startsWith("true", valuePosition)) {
+    enabled = true;
+    return true;
+  }
+
+  if (body.startsWith("false", valuePosition)) {
+    enabled = false;
+    return true;
+  }
+
+  return false;
+}
+
+bool parseJsonUnsigned(const String& body, const char* key, unsigned long& value) {
+  const String quotedKey = String("\"") + key + "\"";
+  const int keyPosition = body.indexOf(quotedKey);
+  if (keyPosition < 0) return false;
+
+  const int colonPosition = body.indexOf(':', keyPosition);
+  if (colonPosition < 0) return false;
+
+  int position = colonPosition + 1;
+  while (position < static_cast<int>(body.length())) {
+    const char c = body[position];
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+    position++;
+  }
+
+  if (position >= static_cast<int>(body.length()) ||
+      body[position] < '0' || body[position] > '9') return false;
+
+  unsigned long parsed = 0;
+  while (position < static_cast<int>(body.length())) {
+    const char c = body[position];
+    if (c < '0' || c > '9') break;
+    const unsigned long digit = static_cast<unsigned long>(c - '0');
+    if (parsed > (ULONG_MAX - digit) / 10UL) return false;
+    parsed = parsed * 10UL + digit;
+    position++;
+  }
+
+  value = parsed;
+  return true;
+}
+
+// ==========================================================
+// 12. POLLING TOGGLE PIR DARI DASHBOARD FLASK
+// ==========================================================
 
 bool syncPirSetting() {
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
 
   WiFiClient client;
+  client.setTimeout(8000);
+  client.setNoDelay(true);
+
   HTTPClient http;
-  http.setConnectTimeout(2500);
-  http.setTimeout(2500);
+  http.setConnectTimeout(8000);
+  http.setTimeout(10000);
+  http.setReuse(false);
 
   if (!http.begin(client, DEVICE_SETTINGS_URL)) {
-    Serial.println("[PIR] Gagal membuka endpoint pengaturan perangkat");
+    settingsFailureCount++;
+    const unsigned long now = millis();
+    if (lastSettingsErrorLogAt == 0 ||
+        now - lastSettingsErrorLogAt >= SETTINGS_ERROR_LOG_MS) {
+      lastSettingsErrorLogAt = now;
+      Serial.println("[PIR] Gagal membuka endpoint device-settings Flask");
+    }
     return false;
   }
 
   http.addHeader("X-API-Key", API_KEY);
+  http.addHeader("Connection", "close");
+
   const int code = http.GET();
   String body;
-  if (code > 0) body = http.getString();
+  String errorText;
+
+  if (code > 0) {
+    body = http.getString();
+  } else {
+    errorText = http.errorToString(code);
+  }
+
   http.end();
 
   if (code != 200) {
-    Serial.printf("[PIR] Gagal mengambil status toggle: HTTP %d\n", code);
+    settingsFailureCount++;
+    const unsigned long now = millis();
+    if (lastSettingsErrorLogAt == 0 ||
+        now - lastSettingsErrorLogAt >= SETTINGS_ERROR_LOG_MS) {
+      lastSettingsErrorLogAt = now;
+      Serial.printf("[PIR] Gagal mengambil status toggle: HTTP %d", code);
+      if (errorText.length() > 0) {
+        Serial.printf(" (%s)", errorText.c_str());
+      }
+      Serial.println();
+      if (body.length() > 0) {
+        Serial.print("[PIR] Respons Flask: ");
+        Serial.println(body);
+      }
+    }
     return false;
   }
 
-  const int keyPos = body.indexOf("\"pir_enabled\"");
-  if (keyPos < 0) {
-    Serial.println("[PIR] Respons Flask tidak memiliki pir_enabled");
+  bool newEnabled = false;
+  unsigned long newAlarmSequence = 0;
+  unsigned long alarmDurationMs = RELAY_DEFAULT_PULSE_MS;
+
+  if (!parsePirEnabled(body, newEnabled) ||
+      !parseJsonUnsigned(body, "alarm_seq", newAlarmSequence)) {
+    settingsFailureCount++;
+    const unsigned long now = millis();
+    if (lastSettingsErrorLogAt == 0 ||
+        now - lastSettingsErrorLogAt >= SETTINGS_ERROR_LOG_MS) {
+      lastSettingsErrorLogAt = now;
+      Serial.println("[DEVICE] Respons Flask tidak memiliki pir_enabled/alarm_seq yang valid");
+      Serial.print("[DEVICE] Body: ");
+      Serial.println(body);
+    }
     return false;
   }
 
-  const int colonPos = body.indexOf(':', keyPos);
-  if (colonPos < 0) return false;
-
-  String value = body.substring(colonPos + 1);
-  value.trim();
-  const bool newEnabled = value.startsWith("true");
+  if (!parseJsonUnsigned(body, "alarm_duration_ms", alarmDurationMs)) {
+    alarmDurationMs = RELAY_DEFAULT_PULSE_MS;
+  }
 
   lastSettingsSuccessAt = millis();
+  settingsFailureCount = 0;
+  lastSettingsErrorLogAt = 0;
 
-  if (newEnabled != pirEnabledRemote) {
-    pirEnabledRemote = newEnabled;
+  const bool firstValidSetting = !hasValidPirSetting;
+  const bool changed = (newEnabled != pirEnabledRemote);
+
+  hasValidPirSetting = true;
+  pirEnabledRemote = newEnabled;
+
+  if (firstValidSetting || changed) {
+    // Ambil keadaan PIR terkini agar saat toggle ON tidak dianggap edge palsu.
     previousPirState = digitalRead(PIR_PIN);
     pendingPirTrigger = false;
 
-    if (!pirEnabledRemote) {
-      setRelay(false);
-      Serial.println("[PIR] SENSOR DINONAKTIFKAN dari dashboard");
+    if (pirEnabledRemote) {
+      Serial.println("[PIR] Status dashboard diterima: ON");
     } else {
-      Serial.println("[PIR] SENSOR DIAKTIFKAN dari dashboard");
+      setRelay(false);
+      Serial.println("[PIR] Status dashboard diterima: OFF");
     }
+  }
+
+  // Sinkronisasi awal hanya mencatat sequence agar ESP32 tidak membunyikan
+  // alarm lama setelah board restart. Sequence baru memicu relay hanya saat PIR ON.
+  if (!hasAlarmSequence) {
+    lastAlarmSequence = newAlarmSequence;
+    hasAlarmSequence = true;
+    Serial.printf("[BUZZER] Sinkronisasi awal alarm_seq=%lu\n", lastAlarmSequence);
+  } else if (newAlarmSequence > lastAlarmSequence) {
+    lastAlarmSequence = newAlarmSequence;
+    if (pirEnabledRemote && newEnabled) {
+      triggerRelayPulse(alarmDurationMs);
+    } else {
+      Serial.println("[BUZZER] Perintah alarm diabaikan karena PIR OFF");
+    }
+  } else if (newAlarmSequence < lastAlarmSequence) {
+    // Server Flask restart sehingga penghitung kembali ke nol. Jangan bunyikan alarm lama.
+    lastAlarmSequence = newAlarmSequence;
+    Serial.println("[BUZZER] Sequence Flask di-reset; sinkronisasi ulang tanpa bunyi");
   }
 
   return true;
 }
 
-// =============================================================
-// 12. PIR TRIGGER KE FLASK
-// =============================================================
+// ==========================================================
+// 13. PIR TRIGGER KE FLASK
+// ==========================================================
 
 bool sendPirTrigger() {
   if (WiFi.status() != WL_CONNECTED) {
@@ -424,9 +611,13 @@ bool sendPirTrigger() {
   }
 
   WiFiClient client;
+  client.setTimeout(8000);
+  client.setNoDelay(true);
+
   HTTPClient http;
-  http.setConnectTimeout(4000);
-  http.setTimeout(5000);
+  http.setConnectTimeout(8000);
+  http.setTimeout(10000);
+  http.setReuse(false);
 
   if (!http.begin(client, TRIGGER_URL)) {
     Serial.println("[PIR] Gagal membuka URL Flask");
@@ -434,27 +625,39 @@ bool sendPirTrigger() {
   }
 
   http.addHeader("X-API-Key", API_KEY);
-  const int code = http.POST("");
+  http.addHeader("Connection", "close");
 
-  Serial.printf("[PIR] HTTP Response: %d\n", code);
+  // Endpoint Flask menerima POST body kosong.
+  const int code = http.POST("");
+  String body;
   if (code > 0) {
-    const String body = http.getString();
-    if (body.length()) Serial.println(body);
+    body = http.getString();
   }
   http.end();
 
-  if (code == 202) {
-    Serial.println("[PIR] Trigger diterima Flask");
+  Serial.printf("[PIR] HTTP Response: %d\n", code);
+  if (body.length() > 0) {
+    Serial.print("[PIR] Respons Flask: ");
+    Serial.println(body);
+  }
+
+  // Terima seluruh respons 2xx sebagai sukses, termasuk 200 atau 202.
+  if (code >= 200 && code < 300) {
+    Serial.println("[PIR] Trigger diterima Flask; kamera/Recorder diproses server");
     return true;
+  }
+
+  if (code < 0) {
+    Serial.printf("[PIR] Detail koneksi: %s\n", http.errorToString(code).c_str());
   }
 
   Serial.println("[PIR] Trigger belum diterima; akan dicoba ulang");
   return false;
 }
 
-// =============================================================
-// 13. SETUP
-// =============================================================
+// ==========================================================
+// 14. SETUP
+// ==========================================================
 
 void setup() {
   Serial.begin(115200);
@@ -462,11 +665,11 @@ void setup() {
 
   Serial.println();
   Serial.println("====================================================");
-  Serial.println(" PEMANTAU RUANGAN - PIR + RELAY + YOLO (FLASK)");
+  Serial.println(" PEMANTAU RUANGAN - PIR + BUZZER RELAY + YOLO (FLASK)");
   Serial.println(" YOLO BERJALAN DI LAPTOP, BUKAN DI ESP32-CAM");
   Serial.println("====================================================");
 
-  // Set latch relay ke OFF sebelum output diaktifkan.
+  // Set level OFF sebelum mengubah pin relay menjadi OUTPUT.
   const uint8_t relayOffLevel = RELAY_ACTIVE_LOW ? HIGH : LOW;
   digitalWrite(RELAY_PIN, relayOffLevel);
   pinMode(RELAY_PIN, OUTPUT);
@@ -490,60 +693,83 @@ void setup() {
   pirReadyAt = millis() + PIR_WARMUP_MS;
   lastSettingsPollAt = 0;
   lastSettingsSuccessAt = 0;
+  hasValidPirSetting = false;
+  pirEnabledRemote = false;
 
   Serial.println("[PIR] Pemanasan sensor 30 detik");
-  Serial.println("[PIR] Status awal OFF sampai Flask memberikan status toggle");
-  Serial.println("[RELAY] GPIO15 siap; relay pulse 1000 ms per trigger PIR");
+  Serial.println("[PIR] Menunggu status toggle dari Flask; kondisi awal OFF");
+  Serial.println("[RELAY] GPIO15 siap untuk buzzer; aktif hanya setelah konfirmasi YOLO");
+  Serial.println("[SYSTEM] YOLO tetap berjalan di Flask meskipun PIR OFF");
 }
 
-// =============================================================
-// 14. LOOP UTAMA
-// =============================================================
+// ==========================================================
+// 15. LOOP UTAMA
+// ==========================================================
 
 void loop() {
   const unsigned long now = millis();
 
+  // Relay pulse berjalan non-blocking.
   serviceRelay();
 
   // Wi-Fi reconnect.
-  if (WiFi.status() != WL_CONNECTED && now - lastWiFiCheckAt >= 5000UL) {
+  if (WiFi.status() != WL_CONNECTED &&
+      now - lastWiFiCheckAt >= 5000UL) {
     lastWiFiCheckAt = now;
-    Serial.println("[WiFi] Mencoba reconnect...");
+    Serial.println("[WiFi] Koneksi terputus; mencoba reconnect...");
     WiFi.reconnect();
   }
 
-  // Sinkronkan toggle PIR dari dashboard setiap 4 detik.
+  // Poll toggle PIR dari dashboard.
   if (WiFi.status() == WL_CONNECTED &&
-      (lastSettingsPollAt == 0 || now - lastSettingsPollAt >= SETTINGS_POLL_MS)) {
+      (lastSettingsPollAt == 0 ||
+       now - lastSettingsPollAt >= SETTINGS_POLL_MS)) {
     lastSettingsPollAt = now;
     syncPirSetting();
   }
 
-  // Fail-safe: jika Flask tidak dapat dihubungi selama 15 detik, nonaktifkan PIR lokal.
-  if (pirEnabledRemote && lastSettingsSuccessAt > 0 &&
-      now - lastSettingsSuccessAt > SETTINGS_STALE_MS) {
-    pirEnabledRemote = false;
-    pendingPirTrigger = false;
-    previousPirState = digitalRead(PIR_PIN);
-    setRelay(false);
-    Serial.println("[PIR] Fail-safe OFF: status Flask tidak diperbarui");
-  }
+  // Fail-safe: hanya OFF jika benar-benar tidak ada respons Flask
+  // selama lebih dari 90 detik.
+  const unsigned long settingsNow = millis();
+
+  if (pirEnabledRemote &&
+    lastSettingsSuccessAt > 0 &&
+    settingsNow - lastSettingsSuccessAt > SETTINGS_STALE_MS) {
+
+  pirEnabledRemote = false;
+  pendingPirTrigger = false;
+  previousPirState = digitalRead(PIR_PIN);
+
+  setRelay(false);
+
+  Serial.println("[PIR] Fail-safe OFF: Flask tidak dapat diperbarui selama 90 detik");
+}
 
   const int pirState = digitalRead(PIR_PIN);
 
-  // Pemanasan sensor PIR setelah boot.
+  // Pemanasan PIR 30 detik.
   if (!pirArmed) {
     previousPirState = pirState;
+
     if (static_cast<long>(now - pirReadyAt) >= 0) {
       pirArmed = true;
       previousPirState = digitalRead(PIR_PIN);
+      lastLoggedPirState = -1;
       Serial.println("[PIR] Sensor siap");
     }
+
     delay(30);
     return;
   }
 
-  // Toggle OFF mematikan pemrosesan trigger PIR saja. Stream kamera dan YOLO Flask tetap berjalan.
+  // Log perubahan level GPIO untuk diagnosis sensor.
+  if (pirState != lastLoggedPirState) {
+    lastLoggedPirState = pirState;
+    Serial.printf("[PIR] GPIO13 = %s\n", pirState == HIGH ? "HIGH" : "LOW");
+  }
+
+  // Toggle PIR OFF hanya menonaktifkan pemicu PIR.
+  // Kamera stream dan inferensi YOLO di Flask tidak dihentikan.
   if (!pirEnabledRemote) {
     previousPirState = pirState;
     pendingPirTrigger = false;
@@ -551,21 +777,24 @@ void loop() {
     return;
   }
 
-  // Deteksi rising edge PIR: LOW -> HIGH.
+  // Deteksi rising edge PIR (LOW -> HIGH).
   const bool risingEdge = (pirState == HIGH && previousPirState == LOW);
   previousPirState = pirState;
 
   if (risingEdge && now - lastPirEdgeAt >= PIR_EDGE_GUARD_MS) {
     lastPirEdgeAt = now;
     pendingPirTrigger = true;
+
     Serial.println("[PIR] AKTIVITAS GERAKAN TERDETEKSI");
-    triggerRelayPulse();
+    Serial.println("[PIR] Trigger dikirim ke Flask; menunggu konfirmasi manusia dari YOLO untuk buzzer");
   }
 
-  // Kirim trigger pertama segera, kemudian retry jika Flask belum menerima.
+  // Kirim trigger ke Flask; ulangi jika koneksi gagal.
   if (pendingPirTrigger &&
-      (lastPirPostAt == 0 || now - lastPirPostAt >= PIR_RETRY_MS)) {
+      (lastPirPostAt == 0 ||
+       now - lastPirPostAt >= PIR_RETRY_MS)) {
     lastPirPostAt = now;
+
     if (sendPirTrigger()) {
       pendingPirTrigger = false;
     }

@@ -40,7 +40,13 @@ def _relay_token_valid(svc) -> bool:
 
 
 def _sync_pir_setting(svc) -> None:
-    """Ambil toggle PIR terkini dari Supabase agar perubahan di Railway tersinkron."""
+    """Sinkronkan toggle PIR dari Supabase dengan jeda agar polling alarm ringan."""
+    now = time.monotonic()
+    with svc.pir_sync_lock:
+        if now - svc.pir_setting_sync_at < 5.0:
+            return
+        svc.pir_setting_sync_at = now
+
     try:
         saved = supa.get_setting("pir_enabled")
         if saved is not None:
@@ -280,6 +286,8 @@ def set_pir():
     svc = _svc()
     svc.pir_enabled = data["enabled"]
     supa.set_setting("pir_enabled", "1" if svc.pir_enabled else "0")
+    with svc.pir_sync_lock:
+        svc.pir_setting_sync_at = time.monotonic()
     log_msg = "AKTIF" if svc.pir_enabled else "NONAKTIF"
     current_app.logger.info("Sensor PIR diubah menjadi %s melalui dashboard.", log_msg)
     return jsonify(pir_enabled=svc.pir_enabled)
@@ -297,7 +305,14 @@ def device_settings():
     if not _device_key_valid(svc):
         return _bad("API key tidak valid.", 401)
     _sync_pir_setting(svc)
-    return jsonify(pir_enabled=bool(svc.pir_enabled))
+    with svc.alarm_lock:
+        alarm_seq = int(svc.alarm_state["sequence"])
+        alarm_duration_ms = int(svc.alarm_state["duration_ms"])
+    return jsonify(
+        pir_enabled=bool(svc.pir_enabled),
+        alarm_seq=alarm_seq,
+        alarm_duration_ms=alarm_duration_ms,
+    )
 
 
 bp.add_url_rule("/api/device-settings", "device_settings", device_settings, methods=["GET"])
@@ -387,6 +402,7 @@ def trigger():
             recording_started = False
 
         svc.last_pir_trigger = now_mono
+
         svc.notifier.notify_pir_activity(
             event_id=event_id,
             when=datetime.now(svc.cfg.tz),
@@ -412,6 +428,8 @@ def set_security_legacy():
     svc = _svc()
     svc.pir_enabled = data["enabled"]
     supa.set_setting("pir_enabled", "1" if svc.pir_enabled else "0")
+    with svc.pir_sync_lock:
+        svc.pir_setting_sync_at = time.monotonic()
     return jsonify(pir_enabled=svc.pir_enabled, security_enabled=svc.pir_enabled)
 
 
